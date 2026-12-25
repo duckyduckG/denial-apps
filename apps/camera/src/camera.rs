@@ -70,6 +70,14 @@ const BLINK: f32 = 0.75;
 /// One turn of the developing arc.
 const SPIN: Duration = Duration::from_millis(900);
 const NOTICE: Duration = Duration::from_millis(motion::NOTICE);
+/// Red accent for video recording controls and elapsed indicator.
+const RECORD_RED: u32 = 0xe53935;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Photo,
+    Video,
+}
 
 enum State {
     Opening,
@@ -119,6 +127,29 @@ pub struct Camera {
     state: State,
     preview: Option<Arc<RenderImage>>,
     zoom: f32,
+    mode: Mode,
+    /// When the active video recording started.
+    recording: Option<Instant>,
+    /// Start or stop recording is in flight.
+    recording_busy: bool,
+    /// Video settings overlay is open.
+    settings_open: bool,
+    /// Available GStreamer video encoders reported by braun.
+    video_encoders: Vec<String>,
+    /// Whether microphone audio capture is supported by braun.
+    audio_supported: bool,
+    /// Record microphone audio with video when supported.
+    video_audio: bool,
+    /// Preferred video encoder name, or empty for automatic selection.
+    video_encoder: String,
+    /// Index into `VIDEO_RESOLUTIONS`.
+    video_resolution: usize,
+    /// Index into `COLOR_PROFILES`.
+    color_profile: usize,
+    /// Index into `VIDEO_BITRATES`.
+    video_bitrate: usize,
+    /// Index into `VIDEO_THREADS`.
+    video_threads: usize,
     grid: bool,
     /// Seconds the timer waits; 0 is off.
     timer: u32,
@@ -213,6 +244,18 @@ impl Camera {
             state: State::Opening,
             preview: None,
             zoom: 1.0,
+            mode: Mode::Photo,
+            recording: None,
+            recording_busy: false,
+            settings_open: false,
+            video_encoders: Vec::new(),
+            audio_supported: false,
+            video_audio: true,
+            video_encoder: String::new(),
+            video_resolution: 0,
+            color_profile: 0,
+            video_bitrate: 0,
+            video_threads: 0,
             grid: false,
             timer: 0,
             countdown: None,
@@ -313,6 +356,16 @@ impl Camera {
                 }
                 self.cameras = cameras;
             }
+            Event::RecordingCapabilities { encoders, audio } => {
+                self.video_encoders = encoders;
+                self.audio_supported = audio;
+                if !audio {
+                    self.video_audio = false;
+                }
+                if !self.video_encoder.is_empty() && !self.video_encoders.contains(&self.video_encoder) {
+                    self.video_encoder.clear();
+                }
+            }
             Event::Opened { id, aspect, lens } => {
                 if let Some(camera) = self.cameras.iter().find(|camera| camera.id == id) {
                     self.facing = Facing::of(camera);
@@ -352,7 +405,25 @@ impl Camera {
                 self.developing = self.developing.saturating_sub(1);
                 self.note(error);
             }
-            Event::Failed(error) => self.state = State::Failed(error.into()),
+            Event::RecordingStarted => {
+                self.recording_busy = false;
+                self.recording = Some(Instant::now());
+            }
+            Event::RecordingStopped => {
+                self.recording_busy = false;
+                self.recording = None;
+                self.note(tr("Saved to Videos"));
+            }
+            Event::RecordingFailed(error) => {
+                self.recording_busy = false;
+                self.recording = None;
+                self.note(error);
+            }
+            Event::Failed(error) => {
+                self.recording_busy = false;
+                self.recording = None;
+                self.state = State::Failed(error.into());
+            }
         }
         cx.notify();
     }
@@ -420,9 +491,13 @@ impl Camera {
         cx.notify();
     }
 
-    /// The shutter: the photo now, or after the timer; during the timer, a
-    /// stop.
+    /// The shutter: in Photo mode, takes a photo (or starts/cancels timer);
+    /// in Video mode, starts or stops video recording.
     fn release(&mut self, cx: &mut Context<Self>) {
+        if self.mode == Mode::Video {
+            self.toggle_recording(cx);
+            return;
+        }
         if self.countdown.is_some() {
             self.cancel_countdown();
             cx.notify();
@@ -432,6 +507,32 @@ impl Camera {
             }
         } else {
             self.shoot(cx);
+        }
+    }
+
+    fn toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recording_busy || !matches!(self.state, State::Live) {
+            return;
+        }
+        let command = if self.recording.is_some() {
+            Command::StopRecording
+        } else {
+            self.settings_open = false;
+            let (_, width, height) = VIDEO_RESOLUTIONS[self.video_resolution];
+            let (_, bitrate_kbps) = VIDEO_BITRATES[self.video_bitrate];
+            let (_, threads) = VIDEO_THREADS[self.video_threads];
+            Command::StartRecording {
+                encoder: self.video_encoder.clone(),
+                audio: self.audio_supported && self.video_audio,
+                width,
+                height,
+                bitrate_kbps,
+                threads,
+            }
+        };
+        if self.commands.try_send(command).is_ok() {
+            self.recording_busy = true;
+            cx.notify();
         }
     }
 
@@ -490,9 +591,13 @@ impl Camera {
         }
     }
 
-    /// Opens camera `id`, unless a burst is being taken; true if asked.
+    /// Opens camera `id`, unless a burst or video recording is active; true if asked.
     fn open(&mut self, id: String) -> bool {
-        if self.capturing || self.commands.try_send(Command::Open(id.clone())).is_err() {
+        if self.capturing
+            || self.recording.is_some()
+            || self.recording_busy
+            || self.commands.try_send(Command::Open(id.clone())).is_err()
+        {
             return false;
         }
         self.camera = Some(id);
@@ -555,7 +660,12 @@ impl Camera {
 
     fn back(&mut self, _: &Back, window: &mut Window, cx: &mut Context<Self>) {
         match self.screen {
-            Screen::Camera => {}
+            Screen::Camera => {
+                if self.settings_open {
+                    self.settings_open = false;
+                    cx.notify();
+                }
+            }
             Screen::Viewer => self.viewer_back(window, cx),
             Screen::Grid => self.go(Screen::Camera, cx),
         }
@@ -588,6 +698,7 @@ impl Camera {
                         || running(&self.turn)
                         || running(&self.arrival)
                         || self.developing > 0
+                        || self.recording.is_some()
                         || self.mark.as_ref().is_some_and(|mark| now - mark.at < MARK_FOR)
                         || self.notice.as_ref().is_some_and(|(_, at)| now - *at < NOTICE)
                 }
@@ -611,7 +722,7 @@ impl Camera {
             .active(move |control| control.bg(pressed))
     }
 
-    fn top_bar(&self, top: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(&self, top: f32, now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
         let look = &self.look;
         let tint = |on: bool| solid(if on { look.accent } else { look.palette.foreground });
         let pressed = solid(look.palette.control);
@@ -629,31 +740,93 @@ impl Camera {
                 .cursor_pointer()
                 .active(move |button| button.bg(pressed))
         };
-        let timer_on = self.timer > 0;
-        let timer = button("timer")
-            .child(icon(Icon::Timer, px(20.), tint(timer_on)))
-            .when(timer_on, |button| {
-                button
-                    .text_color(tint(true))
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(fill("{seconds} s", &[("seconds", &self.timer.to_string())]))
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                let at = TIMERS.iter().position(|&timer| timer == this.timer).unwrap_or(0);
-                this.timer = TIMERS[(at + 1) % TIMERS.len()];
-                this.note(match this.timer {
-                    0 => tr("Timer off").to_string(),
-                    seconds => fill("Timer {seconds} s", &[("seconds", &seconds.to_string())]),
-                });
-                cx.notify();
-            }));
+        let mode_button = |id: &'static str, label: &'static str, target: Mode| {
+            let active = self.mode == target;
+            button(id)
+                .when(active, |b| b.bg(solid(look.palette.control)))
+                .text_color(tint(active))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(tr(label))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.recording.is_none() && !this.recording_busy && this.mode != target {
+                        this.cancel_countdown();
+                        this.mode = target;
+                        cx.notify();
+                    }
+                }))
+        };
+        let mut pill = island(look)
+            .h_full()
+            .rounded_full()
+            .p(px(2.))
+            .flex()
+            .items_center()
+            .gap(px(2.));
+        if let Some(started) = self.recording {
+            let secs = now.saturating_duration_since(started).as_secs();
+            let elapsed = format!("{:02}:{:02}", secs / 60, secs % 60);
+            pill = pill.child(
+                div()
+                    .h_full()
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().size(px(10.)).rounded_full().bg(solid(RECORD_RED)))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(solid(look.palette.foreground))
+                            .child(elapsed),
+                    ),
+            );
+        } else {
+            pill = pill
+                .child(mode_button("mode-photo", "Photo", Mode::Photo))
+                .child(mode_button("mode-video", "Video", Mode::Video));
+            if self.mode == Mode::Photo {
+                let timer_on = self.timer > 0;
+                let timer = button("timer")
+                    .child(icon(Icon::Timer, px(20.), tint(timer_on)))
+                    .when(timer_on, |button| {
+                        button
+                            .text_color(tint(true))
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(fill("{seconds} s", &[("seconds", &self.timer.to_string())]))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let at = TIMERS.iter().position(|&timer| timer == this.timer).unwrap_or(0);
+                        this.timer = TIMERS[(at + 1) % TIMERS.len()];
+                        this.note(match this.timer {
+                            0 => tr("Timer off").to_string(),
+                            seconds => fill("Timer {seconds} s", &[("seconds", &seconds.to_string())]),
+                        });
+                        cx.notify();
+                    }));
+                pill = pill.child(timer);
+            }
+        }
         let grid = button("grid")
             .child(icon(Icon::Gridlines, px(20.), tint(self.grid)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.grid = !this.grid;
                 cx.notify();
             }));
+        pill = pill.child(grid);
+        if self.recording.is_none() {
+            let settings = button("settings")
+                .child(icon(Icon::Settings, px(20.), tint(self.settings_open)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.recording_busy {
+                        this.settings_open = !this.settings_open;
+                        cx.notify();
+                    }
+                }));
+            pill = pill.child(settings);
+        }
         div()
             .absolute()
             .top(px(top))
@@ -662,17 +835,7 @@ impl Camera {
             .h(px(BAR))
             .flex()
             .justify_center()
-            .child(
-                island(look)
-                    .h_full()
-                    .rounded_full()
-                    .p(px(2.))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(timer)
-                    .child(grid),
-            )
+            .child(pill)
     }
 
     fn preview(&self, bounds: (f32, f32, f32, f32), now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
@@ -691,6 +854,11 @@ impl Camera {
             .rounded(radius)
             .bg(solid(look.palette.canvas))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if this.settings_open {
+                    this.settings_open = false;
+                    cx.notify();
+                    return;
+                }
                 let at = event.position();
                 let x = (f32::from(at.x) - left) / width;
                 let y = (f32::from(at.y) - top) / height;
@@ -814,7 +982,7 @@ impl Camera {
     fn controls(&self, room: (f32, f32), now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
         let look = &self.look;
         let foreground = look.palette.foreground;
-        let ready = matches!(self.state, State::Live) && !self.capturing;
+        let ready = matches!(self.state, State::Live) && !self.capturing && !self.recording_busy;
         let newest = self.photos.first().and_then(|path| self.thumbnails.get(path)).cloned();
         let last = newest.map(|thumbnail| {
             let grow = self.arrival.map_or(1.0, |arrival| decelerate(arrival.progress(now)));
@@ -838,7 +1006,17 @@ impl Camera {
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.open_viewer(0, false, window, cx)))
         });
-        let disc = if self.countdown.is_some() {
+        let disc = if self.mode == Mode::Video {
+            if self.recording.is_some() {
+                div().size(px(STOP)).rounded(px(6.)).bg(solid(RECORD_RED))
+            } else {
+                let release = if self.recording_busy { RELEASE_BUSY } else { RELEASE };
+                div()
+                    .size(px(release))
+                    .rounded_full()
+                    .bg(color(RECORD_RED, if ready { 1.0 } else { 0.4 }))
+            }
+        } else if self.countdown.is_some() {
             div().size(px(STOP)).rounded(px(6.)).bg(solid(foreground))
         } else {
             let release = if self.capturing { RELEASE_BUSY } else { RELEASE };
@@ -924,6 +1102,284 @@ impl Camera {
         )
     }
 
+    fn settings_panel(&self, top: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = &self.look;
+        let pressed = solid(look.palette.control);
+        let audio_on = self.audio_supported && self.video_audio;
+        let audio_label = if !self.audio_supported {
+            tr("Unavailable")
+        } else if audio_on {
+            tr("On")
+        } else {
+            tr("Off")
+        };
+        let audio_row = div()
+            .id("setting-audio")
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .when(self.audio_supported, |row| {
+                row.cursor_pointer().active(move |row| row.bg(pressed))
+            })
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(solid(look.palette.foreground))
+                    .child(tr("Microphone")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if audio_on {
+                        solid(look.accent)
+                    } else {
+                        color(look.palette.foreground, 0.55)
+                    })
+                    .child(audio_label),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if this.audio_supported {
+                    this.video_audio = !this.video_audio;
+                    cx.notify();
+                }
+            }));
+
+        let encoder_label = encoder_label(&self.video_encoder);
+        let encoder_row = div()
+            .id("setting-encoder")
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .cursor_pointer()
+            .active(move |row| row.bg(pressed))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(solid(look.palette.foreground))
+                    .child(tr("Video encoder")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(solid(if self.video_encoder.is_empty() {
+                        look.palette.foreground
+                    } else {
+                        look.accent
+                    }))
+                    .child(encoder_label),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if this.video_encoders.is_empty() {
+                    this.video_encoder.clear();
+                } else if this.video_encoder.is_empty() {
+                    this.video_encoder = this.video_encoders[0].clone();
+                } else if let Some(pos) = this
+                    .video_encoders
+                    .iter()
+                    .position(|name| name == &this.video_encoder)
+                {
+                    if pos + 1 < this.video_encoders.len() {
+                        this.video_encoder = this.video_encoders[pos + 1].clone();
+                    } else {
+                        this.video_encoder.clear();
+                    }
+                } else {
+                    this.video_encoder.clear();
+                }
+                cx.notify();
+            }));
+
+        let (res_label, _, _) = VIDEO_RESOLUTIONS[self.video_resolution];
+        let res_row = div()
+            .id("setting-resolution")
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .cursor_pointer()
+            .active(move |row| row.bg(pressed))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(solid(look.palette.foreground))
+                    .child(tr("Resolution")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(solid(if self.video_resolution == 0 {
+                        look.palette.foreground
+                    } else {
+                        look.accent
+                    }))
+                    .child(tr(res_label)),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.video_resolution = (this.video_resolution + 1) % VIDEO_RESOLUTIONS.len();
+                cx.notify();
+            }));
+
+        let (_, color_label) = COLOR_PROFILES[self.color_profile];
+        let color_row = div()
+            .id("setting-color")
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .cursor_pointer()
+            .active(move |row| row.bg(pressed))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(solid(look.palette.foreground))
+                    .child(tr("Color")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(solid(if self.color_profile == 0 {
+                        look.palette.foreground
+                    } else {
+                        look.accent
+                    }))
+                    .child(tr(color_label)),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.color_profile = (this.color_profile + 1) % COLOR_PROFILES.len();
+                let (name, _) = COLOR_PROFILES[this.color_profile];
+                let _ = this.commands.try_send(Command::ColorProfile(name.into()));
+                cx.notify();
+            }));
+
+        let (br_label, _) = VIDEO_BITRATES[self.video_bitrate];
+        let bitrate_row = div()
+            .id("setting-bitrate")
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .cursor_pointer()
+            .active(move |row| row.bg(pressed))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(solid(look.palette.foreground))
+                    .child(tr("Bitrate")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(solid(if self.video_bitrate == 0 {
+                        look.palette.foreground
+                    } else {
+                        look.accent
+                    }))
+                    .child(br_label),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.video_bitrate = (this.video_bitrate + 1) % VIDEO_BITRATES.len();
+                cx.notify();
+            }));
+
+        let (th_label, _) = VIDEO_THREADS[self.video_threads];
+        let threads_row = div()
+            .id("setting-threads")
+            .w_full()
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .cursor_pointer()
+            .active(move |row| row.bg(pressed))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(solid(look.palette.foreground))
+                    .child(tr("Convert threads")),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(solid(if self.video_threads == 0 {
+                        look.palette.foreground
+                    } else {
+                        look.accent
+                    }))
+                    .child(th_label),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.video_threads = (this.video_threads + 1) % VIDEO_THREADS.len();
+                cx.notify();
+            }));
+
+        div()
+            .absolute()
+            .top(px(top))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                island(look)
+                    .occlude()
+                    .w(px(260.))
+                    .p(px(6.))
+                    .rounded(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(audio_row)
+                    .child(encoder_row)
+                    .child(res_row)
+                    .child(bitrate_row)
+                    .child(threads_row)
+                    .child(color_row),
+            )
+    }
+
     fn camera_screen(&self, window: &Window, now: Instant, cx: &mut Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
         let height = f32::from(size.height);
@@ -933,10 +1389,26 @@ impl Camera {
         div()
             .size_full()
             .relative()
-            .child(self.top_bar(bar_top, cx))
+            .child(self.top_bar(bar_top, now, cx))
             .child(self.preview(bounds, now, cx))
+            .when(self.settings_open && self.recording.is_none(), |screen| {
+                screen.child(self.settings_panel(bar_top + BAR + 8.0, cx))
+            })
             .children(self.notice(below, now))
             .child(self.controls((below, height - GESTURE_INSET), now, cx))
+    }
+}
+
+fn encoder_label(name: &str) -> String {
+    match name {
+        "" | "auto" => tr("Auto").to_string(),
+        "v4l2h264enc" => "H.264 (HW)".into(),
+        "v4l2h265enc" => "H.265 (HW)".into(),
+        "v4l2vp8enc" => "VP8 (HW)".into(),
+        "v4l2mpeg4enc" => "MPEG-4 (HW)".into(),
+        "x264enc" => "H.264 (SW)".into(),
+        "openh264enc" => "H.264 (SW)".into(),
+        other => other.to_string(),
     }
 }
 
@@ -950,6 +1422,39 @@ fn zoom_label(zoom: f32, chosen: bool) -> String {
         number.trim_start_matches('0').to_string()
     }
 }
+
+/// Selectable video recording resolutions (`label`, `width`, `height`; `0` = native preview).
+const VIDEO_RESOLUTIONS: &[(&str, u32, u32)] = &[
+    ("Auto", 0, 0),
+    ("480p", 480, 640),
+    ("720p", 720, 960),
+    ("1080p", 1080, 1440),
+];
+
+/// Selectable colour profiles (`protocol name`, `UI label`).
+const COLOR_PROFILES: &[(&str, &str)] = &[
+    ("natural", "Natural"),
+    ("vivid", "Vivid"),
+    ("warm", "Warm"),
+    ("cool", "Cool"),
+    ("mono", "Mono"),
+];
+
+/// Selectable video bitrates (`UI label`, `kbps`; index 0 is default 4 Mbps CBR).
+const VIDEO_BITRATES: &[(&str, u32)] = &[
+    ("4 Mbps", 4000),
+    ("2 Mbps", 2000),
+    ("8 Mbps", 8000),
+    ("16 Mbps", 16000),
+];
+
+/// Selectable GStreamer videoconvert/videoscale thread counts (index 0 is default 4).
+const VIDEO_THREADS: &[(&str, u8)] = &[
+    ("4", 4),
+    ("1", 1),
+    ("2", 2),
+    ("6", 6),
+];
 
 /// A fixed instant for motion that only turns, such as the developing arc.
 fn epoch() -> Instant {

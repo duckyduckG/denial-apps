@@ -71,11 +71,26 @@ pub enum Command {
     /// Crop the middle `1 / zoom` of the frame, in the preview and the
     /// photos.
     Zoom(f32),
+    /// Start recording video into `~/Videos/Camera/`.
+    StartRecording {
+        encoder: String,
+        audio: bool,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        threads: u8,
+    },
+    /// Stop the active video recording.
+    StopRecording,
+    /// Select a colour profile (`"natural"`, `"vivid"`, `"warm"`, `"cool"`, `"mono"`).
+    ColorProfile(String),
 }
 
 pub enum Event {
     /// The cameras braun offers.
     Cameras(Vec<Info>),
+    /// Available video encoders and whether microphone audio is supported.
+    RecordingCapabilities { encoders: Vec<String>, audio: bool },
     /// Camera `id` is open: its frame upright is `aspect` times as tall as
     /// it is wide, and it can focus if it has a `lens`.
     Opened { id: String, aspect: f32, lens: bool },
@@ -85,6 +100,12 @@ pub enum Event {
     Saved(PathBuf),
     /// A photo failed; the camera goes on.
     PhotoFailed(String),
+    /// Video recording started.
+    RecordingStarted,
+    /// Video recording stopped and was saved.
+    RecordingStopped,
+    /// Video recording failed; the camera goes on.
+    RecordingFailed(String),
     /// The camera failed, or braun did.
     Failed(String),
 }
@@ -134,6 +155,12 @@ struct Shot {
     captured: bool,
 }
 
+/// An active video recording.
+struct Recording {
+    path: PathBuf,
+    partial: PathBuf,
+}
+
 struct Engine {
     events: async_channel::Sender<Event>,
     recycle: async_channel::Receiver<Vec<u8>>,
@@ -142,6 +169,7 @@ struct Engine {
     /// The camera the window picked; until it does, the main back one.
     wanted: Option<String>,
     zoom: f32,
+    color_profile: String,
     shown: bool,
     /// The camera asked for and not failed since.
     open: Option<String>,
@@ -150,6 +178,7 @@ struct Engine {
     stalled: bool,
     shots: HashMap<u32, Shot>,
     next_shot: u32,
+    recording: Option<Recording>,
 }
 
 /// Runs the camera until the window goes away.
@@ -165,11 +194,13 @@ pub fn run(
         cameras: Vec::new(),
         wanted: None,
         zoom: 1.0,
+        color_profile: String::from("natural"),
         shown: true,
         open: None,
         stalled: false,
         shots: HashMap::new(),
         next_shot: 1,
+        recording: None,
     };
     loop {
         engine.catch_up();
@@ -217,6 +248,8 @@ impl Engine {
                     let _ = self.events.send_blocking(Event::Cameras(cameras.clone()));
                     self.cameras = cameras;
                     let _ = session.send(&Request::Zoom(self.zoom), &[]);
+                    let _ = session.send(&Request::ColorProfile(self.color_profile.clone()), &[]);
+                    let _ = session.send(&Request::RecordingCapabilities, &[]);
                     self.session = Some(session);
                 }
                 Err(error) => return self.failed(format!("camera service: {error}")),
@@ -276,7 +309,71 @@ impl Engine {
                     let _ = self.events.send_blocking(Event::PhotoFailed(format!("saving the photo: {error}")));
                 }
             }
+            Command::StartRecording {
+                encoder,
+                audio,
+                width,
+                height,
+                bitrate_kbps,
+                threads,
+            } => {
+                if let Err(error) = self.start_recording(encoder, audio, width, height, bitrate_kbps, threads) {
+                    let _ = self
+                        .events
+                        .send_blocking(Event::RecordingFailed(format!("recording video: {error}")));
+                }
+            }
+            Command::StopRecording => {
+                if self.recording.is_some() {
+                    self.send(&Request::StopRecording, &[]);
+                }
+            }
+            Command::ColorProfile(profile) => {
+                self.color_profile = profile.clone();
+                self.send(&Request::ColorProfile(profile), &[]);
+            }
         }
+    }
+
+    fn start_recording(
+        &mut self,
+        encoder: String,
+        audio: bool,
+        width: u32,
+        height: u32,
+        bitrate_kbps: u32,
+        threads: u8,
+    ) -> std::io::Result<()> {
+        if self.recording.is_some() {
+            return Err(std::io::Error::other("already recording"));
+        }
+        let ext = if encoder == "v4l2vp8enc" { "mkv" } else { "mp4" };
+        let path = video_path(ext).ok_or_else(|| std::io::Error::other("no home folder"))?;
+        let folder = path.parent().expect("a video's folder").to_path_buf();
+        std::fs::create_dir_all(&folder)?;
+        let partial = path.with_extension(format!("{ext}.partial"));
+        let file = std::fs::File::create(&partial)?;
+        let pw_stream = if audio { open_pipewire_socket() } else { None };
+        let mut fds = vec![file.as_fd()];
+        if let Some(stream) = &pw_stream {
+            fds.push(stream.as_fd());
+        }
+        if !self.send(
+            &Request::StartRecording {
+                encoder,
+                audio,
+                width,
+                height,
+                bitrate_kbps,
+                threads,
+            },
+            &fds,
+        ) {
+            let _ = std::fs::remove_file(&partial);
+            return Err(std::io::Error::other("the camera service stopped"));
+        }
+        self.recording = Some(Recording { path, partial });
+        Ok(())
     }
 
     /// Opens the photo's files and asks braun for it. While
@@ -380,6 +477,29 @@ impl Engine {
                         let _ = self.events.send_blocking(Event::PhotoFailed(error));
                     }
                 }
+                Reply::RecordingStarted => {
+                    let _ = self.events.send_blocking(Event::RecordingStarted);
+                }
+                Reply::RecordingStopped => {
+                    if let Some(recording) = self.recording.take() {
+                        let event = match std::fs::rename(&recording.partial, &recording.path) {
+                            Ok(()) => Event::RecordingStopped,
+                            Err(error) => Event::RecordingFailed(format!("saving the video: {error}")),
+                        };
+                        let _ = self.events.send_blocking(event);
+                    }
+                }
+                Reply::RecordingFailed(error) => {
+                    if let Some(recording) = self.recording.take() {
+                        let _ = std::fs::remove_file(&recording.partial);
+                    }
+                    let _ = self.events.send_blocking(Event::RecordingFailed(error));
+                }
+                Reply::RecordingCapabilities { encoders, audio } => {
+                    let _ = self
+                        .events
+                        .send_blocking(Event::RecordingCapabilities { encoders, audio });
+                }
             }
         }
     }
@@ -399,6 +519,10 @@ impl Engine {
         self.session = None;
         self.open = None;
         self.fail_shots(|_| true, &error);
+        if let Some(recording) = self.recording.take() {
+            let _ = std::fs::remove_file(&recording.partial);
+            let _ = self.events.send_blocking(Event::RecordingFailed(error.clone()));
+        }
         self.failed(error);
     }
 
@@ -431,4 +555,39 @@ fn photo_path() -> Option<PathBuf> {
         index += 1;
     }
     Some(path)
+}
+
+/// `~/Videos/Camera/VID_<date>_<time>.<ext>`, in local time.
+fn video_path(ext: &str) -> Option<PathBuf> {
+    let folder = PathBuf::from(std::env::var_os("HOME")?).join("Videos/Camera");
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    // SAFETY: localtime_r fills `tm` from `now`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&now, &mut tm) };
+    let name = format!(
+        "VID_{:04}{:02}{:02}_{:02}{:02}{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    );
+    let partial_ext = format!("{ext}.partial");
+    let mut path = folder.join(format!("{name}.{ext}"));
+    let mut index = 1;
+    while path.exists() || path.with_extension(&partial_ext).exists() {
+        path = folder.join(format!("{name}_{index}.{ext}"));
+        index += 1;
+    }
+    Some(path)
+}
+
+/// Connects to the user session's PipeWire socket so the system camera
+/// daemon can capture microphone audio via `pipewiresrc fd=<N>`.
+fn open_pipewire_socket() -> Option<std::os::unix::net::UnixStream> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let name = std::env::var("PIPEWIRE_REMOTE").unwrap_or_else(|_| "pipewire-0".into());
+    let path = PathBuf::from(runtime).join(name);
+    std::os::unix::net::UnixStream::connect(path).ok()
 }

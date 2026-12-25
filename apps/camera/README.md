@@ -44,6 +44,22 @@ Photos are JPEGs at the sensor's full output in
 `<name>.jpg.partial`, which the app renames once braun says it is whole.
 The arc on the last photo turns while photos develop.
 
+## Videos
+
+Switch the top pill to **Video** to record video clips. The shutter turns red
+to start recording and becomes a red stop square while recording, with a live
+`MM:SS` elapsed timer in the top pill. Open the settings button in the top pill (when not recording) to toggle
+microphone audio (`On` / `Off`, passing a connected PipeWire socket to braun),
+choose between `Auto` and any hardware/software GStreamer video encoder
+reported by braun (`H.264 (HW)`, `H.265 (HW)`, `VP8 (HW)`, `MPEG-4 (HW)`,
+`H.264 (SW)`), pick a video resolution (`Auto`, `480p`, `720p`, `1080p`),
+adjust CBR bitrate (`4 Mbps` default, `2`/`8`/`16 Mbps`) and convert threads
+(`4` default, `1`/`2`/`6`), and switch live colour profiles (`Natural`,
+`Vivid`, `Warm`, `Cool`, `Mono`).
+Videos are saved to `~/Videos/Camera/VID_<date>_<time>.mp4` (or `.mkv` when
+VP8 is selected) via braun's `StartRecording` / `StopRecording` session
+requests.
+
 ## Raw frames for tuning
 
 While `~/Pictures/Camera/raw` exists, every photo also keeps the raw frame
