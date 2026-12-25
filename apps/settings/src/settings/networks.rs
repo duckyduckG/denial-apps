@@ -8,6 +8,7 @@ use denial_look::words::fill;
 use denial_look_gpui::say;
 use std::future::Future;
 use std::rc::Rc;
+use std::time::Instant;
 
 use denial_look_gpui::{Icon, icon, island, solid};
 use gpui::{Context, Div, FontWeight, SharedString, Window, div, prelude::*, px};
@@ -62,7 +63,7 @@ impl Settings {
     /// The Wi-Fi page's islands, top to bottom: the switch and the network
     /// the phone is on, the networks in range, and the way to the saved
     /// ones and to a hidden one.
-    pub(super) fn wifi_page(&self, layer: Layer, cx: &mut Context<Self>) -> Vec<Div> {
+    pub(super) fn wifi_page(&self, layer: Layer, now: Instant, cx: &mut Context<Self>) -> Vec<Div> {
         let wifi = &self.wifi;
         let state = &wifi.state;
         if !wifi.read {
@@ -164,14 +165,26 @@ impl Settings {
         ];
 
         if enabled {
+            let refresh = self.refresh_action(
+                "wifi-refresh",
+                "Refresh",
+                live && !state.scanning,
+                wifi.refresh_since,
+                now,
+                cx,
+                |this, _, cx| this.refresh_wifi(cx),
+            );
             if state.networks.is_empty() {
-                parts.push(self.chip_row(if state.scanning || wifi.joining.is_some() {
-                    "Looking for networks…"
-                } else {
-                    "No networks in range"
-                }));
+                parts.push(self.heading_row(
+                    if state.scanning || wifi.refresh_since.is_some() || wifi.joining.is_some() {
+                        "Looking for networks…"
+                    } else {
+                        "No networks in range"
+                    },
+                    [refresh],
+                ));
             } else {
-                parts.push(self.chip_row("Networks"));
+                parts.push(self.heading_row("Networks", [refresh]));
                 parts.push(
                     self.rows_island(state.networks.iter(), SEPARATOR, |network, ends| {
                         self.network_row(network, ends, live, cx)

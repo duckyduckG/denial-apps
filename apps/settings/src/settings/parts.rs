@@ -1,6 +1,8 @@
 //! Pieces every screen is built from: the placing of islands, presses and
 //! buttons, icon tiles, rows, section chips and the top group's contents.
 
+use std::time::Instant;
+
 use denial_look::mobile::TOUCH;
 use denial_look::{
     CONTROL_FILL, HOVER_FILL, PRESSED_FILL, decelerate, floating, lerp_rgb, motion, nested_radius,
@@ -9,7 +11,8 @@ use denial_look::{
 use denial_look_gpui::{Icon, chip, color, control_fill, control_radius, icon, island, say, solid};
 use gpui::{
     AnimationExt, AnyElement, ClickEvent, Context, Div, ElementId, Entity, FontWeight,
-    SharedString, SpringAnimation, SpringConfig, Stateful, Window, div, prelude::*, px,
+    SharedString, SpringAnimation, SpringConfig, Stateful, Transformation, Window, div, prelude::*,
+    px, radians,
 };
 
 use super::{Back, Layer, Motion, Settings};
@@ -323,6 +326,72 @@ impl Settings {
         } else {
             button.rounded_full()
         };
+        if !live {
+            return button.opacity(0.4).into_any_element();
+        }
+        let (background, text) = (solid(self.look.palette.raised), solid(foreground));
+        self.tappable(button, cx, act)
+            .tooltip(move |_, cx| {
+                cx.new(|_| Hint {
+                    said: hint,
+                    background,
+                    text,
+                })
+                .into()
+            })
+            .into_any_element()
+    }
+
+    /// A refresh icon button at a section heading's end. While `since` is
+    /// `Some`, the icon spins smoothly to indicate an active search (unless
+    /// reduced motion is enabled) and ignores further taps until the refresh
+    /// finishes or times out.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn refresh_action(
+        &self,
+        id: &'static str,
+        hint: &'static str,
+        live: bool,
+        since: Option<Instant>,
+        now: Instant,
+        cx: &mut Context<Self>,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let size = if self.wide { 30.0 } else { 40.0 };
+        let foreground = self.look.palette.foreground;
+        let mut glyph = icon(Icon::Flip, px(size * 0.6), solid(foreground));
+        if let Some(started) = since
+            && !self.look.reduced_motion()
+        {
+            let secs = now.saturating_duration_since(started).as_secs_f32();
+            let period = 0.9 * self.look.duration_scale.max(0.1);
+            let angle = -std::f32::consts::TAU * (secs / period).fract();
+            glyph = glyph.with_transformation(Transformation::rotate(radians(angle)));
+        }
+        let button = div()
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(say(hint))
+            .flex_none()
+            .size(px(size))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(glyph);
+        let button = if self.wide {
+            button
+                .bg(control_fill(&self.look))
+                .rounded(control_radius(&self.look))
+        } else {
+            button
+                .bg(color(self.look.palette.glass, self.look.chip_alpha()))
+                .border(px(floating::EDGE_WIDTH))
+                .border_color(color(foreground, self.look.palette.edge_alpha))
+                .rounded_full()
+        };
+        if since.is_some() {
+            return button.opacity(0.75).into_any_element();
+        }
         if !live {
             return button.opacity(0.4).into_any_element();
         }

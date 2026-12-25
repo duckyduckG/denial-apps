@@ -8,6 +8,7 @@ use denial_look::words::fill;
 use denial_look_gpui::say;
 use std::future::Future;
 use std::rc::Rc;
+use std::time::Instant;
 
 use denial_look_gpui::{Icon, island, solid};
 use gpui::{
@@ -46,7 +47,12 @@ fn grouped(code: &str) -> String {
 impl Settings {
     /// The Bluetooth page's islands, top to bottom: the switch and the
     /// phone's name, the paired devices, and the devices nearby.
-    pub(super) fn bluetooth_page(&self, layer: Layer, cx: &mut Context<Self>) -> Vec<Div> {
+    pub(super) fn bluetooth_page(
+        &self,
+        layer: Layer,
+        now: Instant,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
         let bt = &self.bluetooth;
         if !bt.read {
             return Vec::new();
@@ -115,14 +121,26 @@ impl Settings {
                 }),
             );
         }
+        let refresh = self.refresh_action(
+            "bluetooth-refresh",
+            "Refresh",
+            live,
+            bt.refresh_since,
+            now,
+            cx,
+            |this, _, cx| this.refresh_bluetooth(cx),
+        );
         if nearby.is_empty() {
-            parts.push(self.chip_row(if adapter.discovering {
-                "Looking for devices…"
-            } else {
-                "No devices nearby"
-            }));
+            parts.push(self.heading_row(
+                if adapter.discovering || bt.refresh_since.is_some() {
+                    "Looking for devices…"
+                } else {
+                    "No devices nearby"
+                },
+                [refresh],
+            ));
         } else {
-            parts.push(self.chip_row("Devices nearby"));
+            parts.push(self.heading_row("Devices nearby", [refresh]));
             parts.push(
                 self.rows_island(nearby.into_iter(), SEPARATOR, |device, ends| {
                     self.nearby_row(device, ends, live, cx)

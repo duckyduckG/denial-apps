@@ -81,7 +81,8 @@ NetworkManager when its name is on the system bus, since NetworkManager may
 drive iwd itself, else to iwd directly, as Denial's shell decides; it
 switches when either starts or stops. The manager is read whole after every
 change it signals, and the Wi-Fi screens ask it to scan every 10 s while
-they are shown, since managers keep only what their last scan found. The
+they are shown, since managers keep only what their last scan found; the
+Networks heading also has a Refresh button to trigger a scan right away. The
 page has the switch, the network the phone is on, and the networks in
 range; a tap joins one, asking for the password when it takes one, and asks
 again after a wrong one. A saved network's screen has Connect or
@@ -139,7 +140,8 @@ through BlueZ (`org.bluez`). The page has the switch, the phone's name
 (renamed in a dialog), the paired devices (a tap connects or disconnects
 one, its gear opens it) and the named devices nearby (a tap pairs, trusts
 and connects). Discovery runs while a Bluetooth screen is shown and stops
-after; the phone is not made visible to others. A paired device's screen
+after, and the Devices nearby heading has a Refresh button to restart
+discovery right away; the phone is not made visible to others. A paired device's screen
 has Connect or Disconnect, Forget (confirmed), its type, battery and
 address. Settings serves its own pairing agent on the connection it pairs
 from, not as the default agent, so BlueZ asks it only about pairings started

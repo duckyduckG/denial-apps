@@ -390,6 +390,27 @@ impl Link {
         }
     }
 
+    /// Restarts discovery so the controller runs a fresh scan for nearby
+    /// devices.
+    pub async fn restart_looking(&self, adapter: &Adapter) -> zbus::Result<()> {
+        if adapter.discovering {
+            self.stop_looking(adapter).await;
+            match self
+                .call(&adapter.path, ADAPTER, "StartDiscovery", &())
+                .await
+            {
+                Err(zbus::Error::MethodError(name, _, _))
+                    if name.as_str() == "org.bluez.Error.InProgress" =>
+                {
+                    async_io::Timer::after(Duration::from_millis(200)).await;
+                    return self.look(adapter).await;
+                }
+                result => return result,
+            }
+        }
+        self.look(adapter).await
+    }
+
     pub async fn stop_looking(&self, adapter: &Adapter) {
         let _ = self
             .call(&adapter.path, ADAPTER, "StopDiscovery", &())

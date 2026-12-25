@@ -513,6 +513,15 @@ enum Dialog {
     PushAuth,
 }
 
+/// Minimum visible spin duration for a manual Wi-Fi refresh so a fast D-Bus
+/// reply still shows clear search feedback.
+const WIFI_REFRESH_MIN: Duration = Duration::from_secs(2);
+/// Hard timeout for a manual Wi-Fi refresh spinner if no scan completion
+/// signal arrives.
+const WIFI_REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
+/// Respectable timeout for a manual Bluetooth discovery refresh spinner.
+const BLUETOOTH_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Wi-Fi as Settings knows it.
 #[derive(Default)]
 struct Wifi {
@@ -520,6 +529,12 @@ struct Wifi {
     link: Option<wifi::Link>,
     /// Read once at least; until then the page shows nothing.
     read: bool,
+    /// When a manual scan refresh started; Some while the spinner is active.
+    refresh_since: Option<Instant>,
+    /// True once a fresh state arrived during the current manual refresh.
+    refresh_updated: bool,
+    /// Timeout task that stops the manual refresh spinner.
+    refresh_timer: Option<Task<()>>,
     /// The network being joined from here, by SSID, until it is or fails.
     joining: Option<Vec<u8>>,
     /// Why joining a network failed last, by SSID, until it is tried again.
@@ -710,6 +725,10 @@ struct Bluetooth {
     link: Option<bluetooth::Link>,
     /// Heard from BlueZ once at least; until then the page shows nothing.
     read: bool,
+    /// When a manual discovery refresh started; Some while the spinner is active.
+    refresh_since: Option<Instant>,
+    /// Timeout task that stops the manual refresh spinner.
+    refresh_timer: Option<Task<()>>,
     /// The device being paired, connected or disconnected from here, and
     /// what its row says meanwhile.
     busy: Option<(String, &'static str)>,
@@ -1256,6 +1275,19 @@ impl Settings {
                     wifi::Update::Link(link) => view.wifi.link = link,
                     wifi::Update::State(state) => {
                         catalog::set_wifi(state.device.is_some());
+                        if !state.enabled {
+                            view.wifi.refresh_since = None;
+                            view.wifi.refresh_updated = false;
+                            view.wifi.refresh_timer = None;
+                        } else if let Some(started) = view.wifi.refresh_since {
+                            view.wifi.refresh_updated = true;
+                            if !state.scanning && started.elapsed() >= WIFI_REFRESH_MIN {
+                                eprintln!("settings: Wi-Fi manual refresh completed");
+                                view.wifi.refresh_since = None;
+                                view.wifi.refresh_updated = false;
+                                view.wifi.refresh_timer = None;
+                            }
+                        }
                         view.wifi.state = state;
                         view.wifi.read = true;
                     }
@@ -1351,6 +1383,15 @@ impl Settings {
                     bt.link = link;
                     bt.state = state.unwrap_or_default();
                     bt.read = true;
+                    if !bt
+                        .state
+                        .adapter
+                        .as_ref()
+                        .is_some_and(|adapter| adapter.powered)
+                    {
+                        bt.refresh_since = None;
+                        bt.refresh_timer = None;
+                    }
                     catalog::set_bluetooth(bt.state.adapter.is_some());
                     cx.notify();
                 }),
@@ -1515,6 +1556,9 @@ impl Settings {
     /// Until there is Wi-Fi to scan with, it looks again every second.
     fn follow_scanning(&mut self, cx: &mut Context<Self>) {
         if !self.screen.scans() {
+            self.wifi.refresh_since = None;
+            self.wifi.refresh_updated = false;
+            self.wifi.refresh_timer = None;
             self.scanning = None;
             return;
         }
@@ -1526,11 +1570,17 @@ impl Settings {
                 let asked = this.update(cx, |view, _| {
                     let wifi = &view.wifi;
                     let device = wifi.state.device.clone().filter(|_| wifi.state.enabled);
-                    wifi.link.clone().zip(device)
+                    wifi.link
+                        .clone()
+                        .zip(device)
+                        .map(|(link, device)| (link, device, wifi.refresh_since.is_some()))
                 });
                 let wait = match asked {
-                    Ok(Some((link, device))) => {
+                    Ok(Some((link, device, manual))) => {
                         link.scan(&device).await;
+                        if manual {
+                            eprintln!("settings: Wi-Fi scan requested");
+                        }
                         wifi::RESCAN
                     }
                     Ok(None) => Duration::from_secs(1),
@@ -1541,10 +1591,63 @@ impl Settings {
         }));
     }
 
+    /// Runs a fresh Wi-Fi scan right away, spins the refresh button until
+    /// results settle (at least `WIFI_REFRESH_MIN`) or `WIFI_REFRESH_TIMEOUT`,
+    /// and resets the periodic rescan timer.
+    pub(super) fn refresh_wifi(&mut self, cx: &mut Context<Self>) {
+        if !self.wifi.state.enabled || self.wifi.refresh_since.is_some() {
+            return;
+        }
+        let started = Instant::now();
+        self.wifi.refresh_since = Some(started);
+        self.wifi.refresh_updated = false;
+        eprintln!("settings: Wi-Fi manual refresh triggered");
+        cx.notify();
+        self.scanning = None;
+        self.follow_scanning(cx);
+        self.wifi.refresh_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WIFI_REFRESH_MIN).await;
+            let done = this.update(cx, |view, cx| {
+                if view.wifi.refresh_since != Some(started) {
+                    return true;
+                }
+                if view.wifi.refresh_updated && !view.wifi.state.scanning {
+                    eprintln!("settings: Wi-Fi manual refresh completed");
+                    view.wifi.refresh_since = None;
+                    view.wifi.refresh_updated = false;
+                    view.wifi.refresh_timer = None;
+                    cx.notify();
+                    return true;
+                }
+                false
+            });
+            if !matches!(done, Ok(false)) {
+                return;
+            }
+            cx.background_executor()
+                .timer(WIFI_REFRESH_TIMEOUT.saturating_sub(WIFI_REFRESH_MIN))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.wifi.refresh_since == Some(started) {
+                    eprintln!(
+                        "settings: Wi-Fi manual refresh timed out after {}s",
+                        WIFI_REFRESH_TIMEOUT.as_secs()
+                    );
+                    view.wifi.refresh_since = None;
+                    view.wifi.refresh_updated = false;
+                    view.wifi.refresh_timer = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Discovery stops when the controller does, so it is asked again every
     /// few seconds; on leaving, it stops.
     fn follow_looking(&mut self, cx: &mut Context<Self>) {
         if !self.screen.looks() {
+            self.bluetooth.refresh_since = None;
+            self.bluetooth.refresh_timer = None;
             if self.looking.take().is_some() {
                 let bt = &self.bluetooth;
                 if let Some((link, adapter)) = bt.link.clone().zip(bt.state.adapter.clone()) {
@@ -1557,6 +1660,11 @@ impl Settings {
         if self.looking.is_some() {
             return;
         }
+        self.start_looking(false, cx);
+    }
+
+    fn start_looking(&mut self, restart: bool, cx: &mut Context<Self>) {
+        let mut restart = restart;
         self.looking = Some(cx.spawn(async move |this, cx| {
             loop {
                 let asked = this.update(cx, |view, _| {
@@ -1566,16 +1674,75 @@ impl Settings {
                 });
                 let wait = match asked {
                     Ok(Some((link, adapter))) => {
-                        if let Err(error) = link.look(&adapter).await {
-                            eprintln!("settings: looking for Bluetooth devices: {error}");
+                        let restarted = restart;
+                        let result = if restart {
+                            restart = false;
+                            link.restart_looking(&adapter).await
+                        } else {
+                            link.look(&adapter).await
+                        };
+                        match result {
+                            Ok(()) if restarted => {
+                                eprintln!("settings: Bluetooth discovery restarted");
+                            }
+                            Ok(()) => {}
+                            Err(error) => {
+                                eprintln!("settings: looking for Bluetooth devices: {error}");
+                            }
                         }
                         bluetooth::REDISCOVER
                     }
-                    Ok(None) => Duration::from_secs(1),
+                    Ok(None) => {
+                        restart = false;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.bluetooth.refresh_since.is_some() {
+                                view.bluetooth.refresh_since = None;
+                                view.bluetooth.refresh_timer = None;
+                                cx.notify();
+                            }
+                        });
+                        Duration::from_secs(1)
+                    }
                     Err(_) => return,
                 };
                 cx.background_executor().timer(wait).await;
             }
+        }));
+    }
+
+    /// Restarts Bluetooth discovery right away, spins the refresh button for
+    /// `BLUETOOTH_REFRESH_TIMEOUT`, and resets the periodic rediscovery timer.
+    pub(super) fn refresh_bluetooth(&mut self, cx: &mut Context<Self>) {
+        let powered = self
+            .bluetooth
+            .state
+            .adapter
+            .as_ref()
+            .is_some_and(|adapter| adapter.powered);
+        if !powered || self.bluetooth.refresh_since.is_some() {
+            return;
+        }
+        let started = Instant::now();
+        self.bluetooth.refresh_since = Some(started);
+        eprintln!("settings: Bluetooth manual refresh triggered");
+        cx.notify();
+        self.looking = None;
+        self.start_looking(true, cx);
+        self.bluetooth.refresh_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(BLUETOOTH_REFRESH_TIMEOUT)
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.bluetooth.refresh_since == Some(started) {
+                    eprintln!(
+                        "settings: Bluetooth manual refresh finished after {}s",
+                        BLUETOOTH_REFRESH_TIMEOUT.as_secs()
+                    );
+                    view.bluetooth.refresh_since = None;
+                    view.bluetooth.refresh_timer = None;
+                    cx.notify();
+                }
+            });
         }));
     }
 
@@ -1752,7 +1919,11 @@ impl Settings {
     }
 
     fn animating(&self, now: Instant) -> bool {
-        self.arrival.running(now)
+        let spinning = !self.look.reduced_motion()
+            && ((self.screen.scans() && self.wifi.refresh_since.is_some())
+                || (self.screen.looks() && self.bluetooth.refresh_since.is_some()));
+        spinning
+            || self.arrival.running(now)
             || self.dialog.running(now)
             || self.notice.running(now)
             || self.keyboard.motion.running(now)
@@ -1826,11 +1997,11 @@ impl Settings {
                     parts
                 }
                 Content::Settings(sections) => self.page(sections, layer, cx),
-                Content::Wifi => self.wifi_page(layer, cx),
+                Content::Wifi => self.wifi_page(layer, now, cx),
                 Content::Hotspot => self.hotspot_page(layer, cx),
                 Content::Mobile => self.mobile_page(layer, cx),
                 Content::Location => self.location_page(layer, cx),
-                Content::Bluetooth => self.bluetooth_page(layer, cx),
+                Content::Bluetooth => self.bluetooth_page(layer, now, cx),
                 Content::Battery => self.battery_page(layer, cx),
                 Content::Lights => self.lights_page(layer, cx),
                 Content::Color => self.color_page(layer, cx),
