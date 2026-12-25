@@ -23,6 +23,7 @@ mod location;
 mod lock;
 mod mobile;
 mod name;
+mod nfc;
 mod plugins;
 mod presence;
 mod props;

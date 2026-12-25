@@ -103,6 +103,12 @@ the primary Wi-Fi interface; sharing Wi-Fi uses a dedicated virtual AP
 interface (`ap0` / `uap0`) when present so the primary station interface
 stays connected to Wi-Fi.
 
+NFC is real (`src/nfc.rs`, `src/settings/nfc.rs`), through
+`org.phonewave.Nfc1` on the system bus (`/org/phonewave/Nfc`). It is listed
+only when the service reports an NFC controller, toggles controller power
+(`SetPowered`), follows `StateChanged` and `TagDetected` signals, and shows
+the most recently detected tag's UID, protocol, and ATQA/SAK when available.
+
 Mobile network is real too (`src/mobile.rs`, `src/settings/cellular.rs`):
 it reads dmail, Phonewave's modem service (`org.dmail` on the system bus),
 and follows its property changes. The page shows the network the phone is

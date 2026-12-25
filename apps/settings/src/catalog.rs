@@ -32,6 +32,8 @@ pub enum Content {
     Wifi,
     /// Wi-Fi hotspot, through NetworkManager.
     Hotspot,
+    /// NFC controller and tag detection, through `org.phonewave.Nfc1`.
+    Nfc,
     /// The modem, through dmail.
     Mobile,
     /// The GPS through dmail, and the apps' answers to Denial's location
@@ -345,6 +347,13 @@ pub static GROUPS: &[Group] = &[
                 icon: Icon::Hotspot,
                 summary: "Share this phone's connection",
                 content: Content::Hotspot,
+            },
+            Page {
+                id: "nfc",
+                title: "NFC",
+                icon: Icon::Network,
+                summary: "Tags and contactless devices",
+                content: Content::Nfc,
             },
         ],
     },
@@ -1488,6 +1497,13 @@ pub fn set_bluetooth(present: bool) {
     BLUETOOTH.store(present, Ordering::Relaxed);
 }
 
+/// Whether the NFC service reports a controller, as Settings last found.
+static NFC: AtomicBool = AtomicBool::new(false);
+
+pub fn set_nfc(present: bool) {
+    NFC.store(present, Ordering::Relaxed);
+}
+
 /// Whether the home screen lists `page` now.
 pub fn shown(page: &Page) -> bool {
     match page.content {
@@ -1497,6 +1513,7 @@ pub fn shown(page: &Page) -> bool {
         Content::Bluetooth => BLUETOOTH.load(Ordering::Relaxed),
         // A hotspot shares over Wi-Fi.
         Content::Hotspot => WIFI.load(Ordering::Relaxed),
+        Content::Nfc => NFC.load(Ordering::Relaxed),
         Content::Monitor(_) => MONITOR.load(Ordering::Relaxed),
         Content::Plugins => crate::plugins::available(),
         Content::Lights => LIGHTS.load(Ordering::Relaxed),
@@ -1654,6 +1671,7 @@ pub fn items() -> impl Iterator<Item = (&'static Page, &'static Section, &'stati
             Content::Display => DISPLAY_SETTINGS,
             Content::Wifi
             | Content::Hotspot
+            | Content::Nfc
             | Content::Mobile
             | Content::Location
             | Content::Bluetooth

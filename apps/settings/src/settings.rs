@@ -26,6 +26,7 @@ mod input;
 mod lights;
 mod monitor;
 mod networks;
+mod nfc;
 mod output_modes;
 mod page;
 mod panel;
@@ -826,6 +827,7 @@ pub struct Settings {
     keyboard: Keyboard,
     wifi: Wifi,
     hotspot: hotspot::Hotspot,
+    nfc: nfc::Nfc,
     mobile: Mobile,
     location: Location,
     power: Power,
@@ -875,6 +877,7 @@ pub struct Settings {
     _joining: Task<()>,
     _mobile: Task<()>,
     _location: Task<()>,
+    _nfc: Task<()>,
     _power: Task<()>,
     _display: Task<()>,
     /// Reading the panel again every second, while the Display page shows.
@@ -1129,6 +1132,7 @@ impl Settings {
             keyboard,
             wifi: Wifi::default(),
             hotspot: hotspot::Hotspot::default(),
+            nfc: nfc::Nfc::default(),
             _settings: cx.spawn(async move |this, cx| Self::follow_settings(this, cx).await),
             _wifi: cx.spawn(async move |this, cx| Self::follow_wifi(this, cx).await),
             _joining: Task::ready(()),
@@ -1136,6 +1140,7 @@ impl Settings {
             _mobile: cx.spawn(async move |this, cx| Self::follow_mobile(this, cx).await),
             location: Location::default(),
             _location: cx.spawn(async move |this, cx| Self::follow_location(this, cx).await),
+            _nfc: cx.spawn(async move |this, cx| Self::watch_nfc(this, cx).await),
             power: Power::default(),
             lights: {
                 let lights = crate::lights::lights();
@@ -1999,6 +2004,7 @@ impl Settings {
                 Content::Settings(sections) => self.page(sections, layer, cx),
                 Content::Wifi => self.wifi_page(layer, now, cx),
                 Content::Hotspot => self.hotspot_page(layer, cx),
+                Content::Nfc => self.nfc_page(layer, cx),
                 Content::Mobile => self.mobile_page(layer, cx),
                 Content::Location => self.location_page(layer, cx),
                 Content::Bluetooth => self.bluetooth_page(layer, now, cx),
